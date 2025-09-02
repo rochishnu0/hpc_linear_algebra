@@ -1,0 +1,316 @@
+Implementation Details of the CUDA-based Banded Solver
+---------------------------------------------------
+
+The following text compiles all implementation details of the CUDA-based banded solver for batches of linear systems with band-structured matrices, as described in the paper "GPU-based LU Factorization and Solve on Batches of Matrices with Band Structure" by Abdelfattah et al., published in SC-W 2023, November 12–17, 2023, Denver, CO, USA. The solver addresses linear systems Ax = b, where A is a band matrix with kl sub-diagonals (lower bandwidth) and ku super-diagonals (upper bandwidth), stored in LAPACK band storage format. The solver is designed for NVIDIA GPUs using CUDA, with considerations for AMD GPUs using ROCm, and supports applications such as PELE, XGC, and SUNDIALS. The implementation includes three main routines: band LU factorization (dgbtrf_batch), band triangular solve (dgbtrs_batch), and a top-level driver (dgbsv_batch). Below, the details are extracted directly from the paper, organized by section, with minimal rephrasing to preserve fidelity.
+
+1. Band Matrix Layout (Section 3)
+--------------------------------
+"We assume here that all matrices have the same dimensions and the same band structure. Also, the data layout is identical to the standard LAPACK representation of band matrices. Figure 2 shows a 9 × 9 band matrix in the column-major layout and its representation using the LAPACK’s band storage. A band matrix is characterized by the number of super-diagonals (upper bandwidth ku) and the number of sub-diagonals (lower bandwidth kl). A band storage simply treats every diagonal as a row in the band data layout. [...] Note that the band storage requires extra kl rows at the top, marked by '+' in Figure 2, for the fill-in resulting from the partial pivoting during the factorization. Elements marked by '*' are not referenced."
+
+- Data Structure: Each band matrix is stored in a 2D array of size (kl + ku + 1) × n, where n is the matrix dimension. The band storage maps matrix element A(i,j) to the array at position (i - j + ku, j), covering rows from max(0, j - ku) to min(n-1, j + kl). Additional kl rows are allocated to accommodate fill-in from partial pivoting.
+- Assumptions: All matrices in a batch share identical dimensions (n × n) and bandwidths (kl, ku).
+
+2. Band Routines’ User Interface (Section 4)
+-------------------------------------------
+"Our solution accepts an array of pointers specifying the locations of each matrix, its pivot vector, and its right hand side(s). Each operation has a dedicated return code in the info array. A user-defined GPU stream or queue is also required. Below are the interface declarations of the three main functions described in this paper."
+
+- Interface Declarations:
+  ```
+  /* band LU factorization */
+  void dgbtrf_batch(int n, int m, int kl, int ku,
+                    double** A_array, int lda, int** piv_array,
+                    int *info, int batch, gpu_stream_t stream);
+  /* forward/backward solve */
+  void dgbtrs_batch(transpose_t transA,
+                    int n, int kl, int ku, int nrhs,
+                    double** A_array, int lda, int **piv_array,
+                    double** B_array, int ldb, int *info,
+                    int batch, gpu_stream_t stream);
+  /* top-level API (factorize and solve) */
+  void dgbsv_batch(int n, int kl, int ku, int nrhs,
+                   double** A_array, int lda, int **piv_array,
+                   double** B_array, int ldb, int *info,
+                   int batch, gpu_stream_t stream);
+  ```
+
+- Parameters:
+  - n: Matrix dimension (number of rows/columns).
+  - m: Number of columns (set equal to n for square matrices).
+  - kl: Number of sub-diagonals (lower bandwidth).
+  - ku: Number of super-diagonals (upper bandwidth).
+  - nrhs: Number of right-hand sides.
+  - A_array: Array of pointers to band matrices in device memory, each in LAPACK band storage.
+  - lda: Leading dimension of band storage (lda = kl + ku + 1).
+  - piv_array: Array of pointers to pivot vectors, storing row interchange indices.
+  - B_array: Array of pointers to RHS vectors, each of size n × nrhs.
+  - ldb: Leading dimension of RHS vectors (ldb = n).
+  - info: Array of status codes, where info[i] ≠ 0 indicates an error (e.g., singular matrix) for the i-th system.
+  - batch: Number of matrices in the batch.
+  - stream: GPU stream for asynchronous execution.
+  - transA: Transpose option for dgbtrs_batch (‘N’ for no transpose, ‘T’ for transpose).
+
+- Design Notes:
+  - Follows LAPACK conventions for band solvers (GBSV, GBTRF, GBTRS).
+  - Uses arrays of pointers for flexibility in memory management.
+  - Supports asynchronous execution via user-defined streams, enabling overlap with other GPU operations.
+
+3. Band LU Factorization (dgbtrf_batch, Section 5)
+-------------------------------------------------
+The band LU factorization implements LU decomposition with partial pivoting. Three designs are described: reference, fully fused, and sliding window.
+
+3.1 Reference Implementation (Section 5.1)
+"We first begin with a reference implementation that supports any matrix size and any combination of lower/upper bandwidths. This approach is not expected to be performance efficient, but it guarantees the same numerical behavior regardless of the input characteristics. Our design is based on the memory-bound building blocks of the column-wise factorization (GBTF2). A pseudo code is shown below:"
+
+```
+kv = kl + ku;
+ju = 0;
+for (j = 0; j < min(m, n); j++) {
+    // length of current column
+    km = 1 + min(kl, n - j - 1);
+    pivot = IAMAX(km, A(kv, j));
+    ju = GET_UPDATE_BOUND(kl, ku, j, pivot, ju);
+    SET_FILLIN(m, n, kl, ku, A, j, ju);
+    // swap to the right only
+    SWAP(m, n, kl, ku, A(kv, j), j, ju, pivot);
+    // scale the current column
+    SCAL(km-1, A(kv+1, j), 1/A(kv, j));
+    // rank-1 update
+    RANK_ONE_UPDATE(m, n, kl, ku, A(kv, j), ju);
+}
+```
+
+- Algorithm Details:
+  - kv: Total bandwidth (kl + ku).
+  - ju: Update bound, tracking the last column affected by pivoting.
+  - For each column j:
+    - km: Length of column j, computed as 1 + min(kl, n - j - 1).
+    - IAMAX: Finds the index of the maximum absolute element in the km elements of column j, starting at A(kv, j).
+    - GET_UPDATE_BOUND: Computes ju = max(ju, min(j + ku + (pivot - j), n - 1)), determining columns affected by the pivot.
+    - SET_FILLIN: Sets fill-in elements in the band storage for columns j to ju.
+    - SWAP: Swaps rows in the trailing submatrix (to the right of column j) based on the pivot.
+    - SCAL: Scales km-1 sub-diagonal elements by the reciprocal of the pivot A(kv, j).
+    - RANK_ONE_UPDATE: Updates the trailing submatrix from column j+1 to ju.
+  - Differences from Dense LU:
+    - Lower factor L is not stored in final form; row swaps affect only the trailing submatrix to maintain kl rows.
+    - Updates are limited to columns determined by ju, not the entire trailing matrix.
+
+- Execution:
+  - CPU manages the factorization loop, launching GPU kernels for IAMAX, SWAP, SCAL, and RANK_ONE_UPDATE.
+  - Follows a fork-join parallel model, with synchronization after each kernel.
+  - Kernels are memory-bound, operating on column-wise data in band storage.
+
+- Performance:
+  - Slower than a multicore CPU solution due to kernel launch overheads and memory-bound operations.
+  - Serves as a baseline ensuring numerical correctness.
+
+3.2 Fully Fused Factorization (Section 5.2)
+"Perhaps the simplest approach for achieving high performance is a fully fused factorization in the shared memory of the GPU. Fully fused factorizations have the advantage of an optimal memory traffic, since each matrix is read/written exactly once from/to the global memory. While storing the matrix in the register file could yield a faster data access, it is not straightforward to map the matrix in the band layout into the register file in an algorithm-friendly manner. First, thread ownership of matrix elements is often designed as one row per thread in one-sided factorizations [7], which enables coalesced memory accesses. However, a band layout stores a matrix row in the reverse-diagonal direction. Second, unlike dense factorizations, the length of a row is dependent on the (kl, ku) pair, and an efficient use of the register file would probably require this pair to be known at compile time. This is why we opt for a in-shared-memory factorization, where referencing the input matrix is more flexible. Our fused solution works for any (kl, ku) pair, and does not require dedicated compilation for specific band sizes. It also works for any matrix sizes, as long as the matrix fits in the shared memory of the GPU."
+
+- Design:
+  - Entire matrix is cached in GPU shared memory for factorization.
+  - Shared memory is chosen over registers because:
+    - Band layout stores rows in reverse-diagonal direction, complicating thread-to-row mapping.
+    - Row length varies with (kl, ku), requiring compile-time knowledge for efficient register use.
+  - Shared memory is as fast as L1 cache, enabling efficient access.
+  - No dedicated compilation needed for specific (kl, ku) pairs.
+
+- Algorithm:
+  - Factorizes one column at a time, similar to the reference implementation.
+  - No blocking techniques are used, as shared memory access is sufficiently fast.
+  - Performs IAMAX, SWAP, SCAL, and RANK_ONE_UPDATE within shared memory.
+  - Reads matrix from global memory once, writes back once.
+
+- Threading:
+  - Minimum number of threads: kl + 1 per matrix.
+  - One CUDA block per matrix in the batch.
+
+- Shared Memory Requirements:
+  - Size: (kl + ku + 1) × n × sizeof(double).
+  - Must fit within GPU shared memory (e.g., 224 KB on NVIDIA H100, 64 KB on AMD MI250x).
+
+- Performance:
+  - Gains over CPU for small matrices (n ≤ 64) due to optimal memory traffic.
+  - For larger sizes, performance degrades due to shared memory pressure:
+    - On AMD MI250x, performance drops by ~2× from n = 416 to 448 for (kl, ku) = (2, 3), as shared memory usage exceeds half the 64 KB limit, reducing occupancy from 2 to 1.
+    - On NVIDIA H100, larger shared memory (224 KB) delays the drop but still limits throughput for larger n.
+  - Slower than CPU for large matrices and fails if matrix exceeds shared memory capacity (Figure 3).
+
+3.3 Sliding Window Factorization (Section 5.3)
+"In order to solve the occupancy problem, we developed a new design that significantly improves over the fully fused approach. It uses a 'sliding window' technique, which caches only part of the matrix that will be affected by the current factorization iteration. This is an interesting property of the band LU factorization, which we exploit in this design. During the factorization of the jth column, the last column affected by the factorization depends on the pivot location and can be expressed as ju = max(ju, min(j + ku + jp, N-1)), where jp is the current pivot location. The worst case scenario would be when jp = kl (based on a zero-based indexing), which means having, at maximum, (kv + 1) columns to update, where kv = kl + ku."
+
+- Design Concept (Figure 4):
+  - Caches a sliding window in shared memory, consisting of:
+    - Factor Window: nb columns being factorized (nb is a tunable blocking size).
+    - Update Window: Up to kv = kl + ku additional columns affected by pivoting.
+  - Window Size: (kv + nb + 1) columns × (kv + kl + 1) rows.
+  - Iterations: ceil(N / nb), where N is the matrix column count.
+  - Window shifts across the matrix, processing nb columns per iteration.
+
+- Algorithm:
+  - For each iteration (j = 0 to N, step nb):
+    - Load factor window (nb columns) and update window (up to kv columns) into shared memory.
+    - For each column jj in [j, j + nb - 1]:
+      - Compute km = 1 + min(kl, n - jj - 1).
+      - Find pivot using IAMAX.
+      - Update ju = max(ju, min(jj + ku + (pivot - jj), n - 1)).
+      - Set fill-in elements.
+      - Swap rows in the trailing submatrix within the window.
+      - Scale sub-diagonal elements.
+      - Perform rank-1 update on columns jj+1 to min(ju, j + nb + kv).
+    - Write updated window back to global memory.
+  - Iterations are performed within a single kernel, shifting the window in shared memory to avoid kernel launch overheads and redundant global memory traffic.
+
+- Shared Memory:
+  - Size: (kv + nb + 1) × (kv + kl + 1) × sizeof(double).
+  - Constant for a given (kl, ku), independent of matrix size, unlike fully fused approach.
+  - Reduces memory pressure, improving occupancy.
+
+- Tuning Parameters:
+  - Blocking size (nb): Determines the number of columns factorized per iteration.
+  - Number of threads per matrix: Minimum kl + 1, no upper limit.
+  - Tuned via benchmark sweeps for square matrices up to n = 1024, with kl, ku in [0:32].
+  - Post-processing extracts optimal parameters for each (kl, ku) pair.
+  - Separate sweeps conducted for NVIDIA H100 and AMD MI250x GPUs.
+
+- Performance:
+  - Outperforms fully fused approach for larger matrices by maintaining high occupancy.
+  - Maintains advantage over parallel CPU solution (Figure 5).
+  - Speedups on NVIDIA H100: min 2.13×, max 3.43×, avg 3.07× for (kl, ku) = (2, 3); min 3.07×, max 4.27×, avg 3.56× for (kl, ku) = (10, 7).
+  - Speedups on AMD MI250x: min 1.67×, max 2.32×, avg 1.88× for (kl, ku) = (2, 3); min 0.96×, max 2.01×, avg 1.16× for (kl, ku) = (10, 7) (Table 1).
+  - Larger band sizes impact AMD performance due to 64 KB shared memory limit.
+
+3.4 The Complete Picture (Section 5.4)
+"The three different designs of the band LU factorization are put together under the same interface in Section 4. In most cases, the sliding window approach is selected, since it covers a very wide range of band sizes regardless of the matrix size. However, for very small matrices (e.g., up to 64 × 64), the fully fused kernel has a slight advantage, since it does not have the overhead of shifting the sliding window in shared memory, which requires extra synchronization steps. The reference implementation is kept as a safe guard."
+
+- Hybrid Implementation:
+  - Sliding Window: Default for most cases, especially n > 64.
+  - Fully Fused: Used for n ≤ 64 due to lower overhead.
+  - Reference: Fallback for correctness or unsupported configurations.
+- Selection: Based on empirical results, considering matrix size and bandwidth.
+
+4. Band Triangular Solve (dgbtrs_batch, Section 6)
+-------------------------------------------------
+"We follow a similar approach by first providing a reference implementation that proceeds one column at a time. Note that the upper bandwidth is now equal to (kv = kl + ku). In addition, recall that the lower factor L is still stored in kl rows below the diagonal, but in order to reconstruct its dense form, each column j ∈ {0,1,⋯,N-1} must undergo a number of row interchanges defined by the pivot entries in the interval [0:j]. However, recovering L in its final form is inefficient due to data movement and the need for an extra workspace. Instead, we apply the pivot entries progressively on the RHS matrix, coupled with rank-1 updates. For each column j ∈ {0,1,⋯,N-1} in the lower factor, two GPU kernels perform a pair of (row swap, rank-1 updates) operations on the RHS matrix. For the upper factor, a column-wise backward triangular solver is developed."
+
+4.1 Reference Implementation
+- Forward Solve (L y = b):
+  - Avoids reconstructing L by applying pivots progressively to the RHS.
+  - For each column j:
+    - Applies row interchanges from pivots in [0:j].
+    - Performs rank-1 update on the RHS.
+  - Two GPU kernels per column: one for row swap, one for rank-1 update.
+- Backward Solve (U x = y):
+  - Column-wise triangular solver for the upper factor U.
+  - Processes columns from j = N-1 to 0.
+- Execution: CPU manages the loop, launching kernels for each operation.
+- Limitations: Inefficient due to data movement and kernel launch overheads.
+
+4.2 Sliding Window Implementation
+"We also develop two blocked versions of the forward/backward triangular solves. Figure 6 shows a combined view of the two solvers. Similar to the sliding window factorization, the optimized kernels perform ceil(N/nb) iterations, where at each iteration, nb columns of the lower/upper factors are cached in the register file. Assuming one RHS for simplicity, the forward solver begins with the first nb columns of the lower factor and the top nb elements of the RHS vector. The solver needs to cache at most (nb + kl) elements from the RHS vector in shared memory to accommodate all the pivoting and rank-1 updates of the nb columns of L. After all the updates are performed, the top nb elements of the RHS vector are written back to the global memory, and the remaining elements are shifted up in shared memory for the next nb columns of L. For the backward solve, a similar approach is taken except that the solver begins with that last nb columns of the upper factor and the bottom nb elements of the RHS vector. At each iteration, it solves the bottom nb elements, but needs to cache at most (nb + kv) elements to accommodate the necessary updates. The kernel writes the bottom nb elements into global memory, shifts down the remaining elements from the RHS vector, and proceeds to the next iteration."
+
+- Forward Solve:
+  - Caches: nb columns of L and up to (nb + kl) RHS elements in shared memory.
+  - Iterations: ceil(N / nb).
+  - Per iteration:
+    - Load first nb columns of L and top (nb + kl) RHS elements.
+    - Apply pivots and rank-1 updates for nb columns.
+    - Write top nb RHS elements to global memory.
+    - Shift remaining RHS elements up in shared memory.
+  - Threading: One block per matrix, threads handle loading and updates.
+
+- Backward Solve:
+  - Caches: nb columns of U and up to (nb + kv) RHS elements in shared memory.
+  - Starts with last nb columns of U and bottom (nb + kv) RHS elements.
+  - Per iteration:
+    - Solve bottom nb RHS elements using U.
+    - Write bottom nb RHS elements to global memory.
+    - Shift remaining RHS elements down.
+  - Threading: Similar to forward solve.
+
+- Shared Memory:
+  - Forward: (nb + kl) for RHS + nb × (kl + 1) for L.
+  - Backward: (nb + kv) for RHS + nb × (kv + 1) for U.
+  - Smaller than factorization requirements, optimized for data reuse.
+
+- Performance:
+  - Blocked approach reduces global memory traffic compared to reference.
+  - Integrated into dgbsv_batch for overall performance gains.
+
+5. Band Factorization and Solve (dgbsv_batch, Section 7)
+-------------------------------------------------------
+"The LAPACK standards define GBSV as a driver routine that calls the factorization (GBTRF) followed by the triangular solves (GBTRS). This is partially the case in our design, except that small sizes are handled using a single kernel that performs the factorization and the solve in a single context. This obviously maximizes the data reuse and the bandwidth utilization for very small sizes. Similar to a previous work on the fully dense GESV routine [11], the fused GBSV kernel performs the band LU factorization on the augmented matrix [A|B] in shared memory, which implicitly performs the forward triangular solve. After the factorization is complete, the backward solve is performed in the shared memory as well."
+
+- Standard Approach:
+  - Calls dgbtrf_batch for LU factorization.
+  - Calls dgbtrs_batch for forward and backward solves.
+  - Used for larger matrices (n > 64).
+
+- Fused Kernel:
+  - For n ≤ 64 and nrhs = 1:
+    - Factorizes augmented matrix [A|B] in shared memory.
+    - LU factorization implicitly performs forward solve (L y = b).
+    - Backward solve (U x = y) follows in shared memory.
+  - Advantages:
+    - Maximizes data reuse, reducing global memory bandwidth.
+    - Eliminates separate kernel launches for factorization and solve.
+  - Empirical Threshold: Enabled for n ≤ 64 based on performance tests.
+
+- Performance (Figure 7):
+  - Fused kernel outperforms standard approach for small sizes.
+  - For larger sizes, sliding window factorization and solve maintain efficiency.
+
+6. Final Performance Results for GBSV (Section 8)
+------------------------------------------------
+"Figure 8 shows the final GBSV performance when solving for a single right hand side. The relative speedups against the CPU solution are shown in Table 2. In most cases, the GPU solution is better than the CPU solution. However, the CPU remains a close competitor for AMD GPUs, especially for larger lower/upper bandwidths. The main reason is that band matrices do not have sufficient parallelism within a single problem. Most of the performance gain against the CPU is based on how many factorization/solves can be executed concurrently on the GPU. Our design choice is based on shared memory blocking, so the shared memory capacity plays a pivotal role on the level of concurrency. This explains the performance gap between the H100 GPU and the MI250x GPUs."
+
+- Hardware:
+  - NVIDIA H100-PCIe GPU (CUDA 12.1).
+  - AMD MI250x GPU (single GCD, ROCm 5.5.1).
+  - Intel Xeon Gold 6140 CPU (Skylake, MKL 2023.0.1).
+
+- Speedups for nrhs = 1 (Table 2):
+  - H100: min 3.33×, max 4.85×, avg 3.69× for (kl, ku) = (2, 3); min 4.12×, max 7.67×, avg 4.64× for (kl, ku) = (10, 7).
+  - MI250x: min 1.40×, max 2.11×, avg 1.57× for (kl, ku) = (2, 3); min 1.42×, max 3.41×, avg 1.61× for (kl, ku) = (10, 7).
+
+- Multiple RHS (nrhs = 10, Figure 9, Table 3):
+  - H100: min 3.33×, max 4.85×, avg 3.69× for (kl, ku) = (2, 3); min 4.12×, max 7.67×, avg 4.64× for (kl, ku) = (10, 7).
+  - MI250x: Similar trends, but limited by shared memory.
+  - CPU (MKL): Execution time increases by 2.18× for (kl, ku) = (2, 3), 1.93× for (kl, ku) = (10, 7).
+  - H100: Execution time increases by 49% for (kl, ku) = (2, 3), 25% for (kl, ku) = (10, 7).
+
+- Bottlenecks:
+  - Shared Memory Capacity: H100 (224 KB) vs. MI250x (64 KB) limits concurrency on AMD GPUs.
+  - Memory Bandwidth: H100 achieves 1.92 TB/s vs. 1.31 TB/s on MI250x (47% higher), but performance gap (up to 3.68× for (kl, ku) = (10, 7)) indicates shared memory is critical.
+  - Band matrices lack fine-grain parallelism within a single problem, relying on batch-level concurrency.
+
+7. Discussion and Limitations (Section 8.1)
+------------------------------------------
+"According to the description and the performance of the proposed solver, it is clear that it does not take full advantage of the register file, although it is usually larger than the shared memory on modern GPUs. This indeed becomes a limiting factor on hardware with relatively small shared memory. As mentioned earlier, caching the matrix in the register file would be a non-trivial task, and would probably require (kl, ku) to be known at compile-time in order to guarantee efficient indexing and avoid spilling. However, it is impractical to compile (KL × KU) kernel instances for every pair (kl ∈ [0:KL-1], ku ∈ [0:KU-1]). For example, if KL = KU = 15, there are 256 kernel instances to compile."
+
+- Register File Limitations:
+  - Band layout complicates mapping to registers, requiring compile-time (kl, ku) knowledge.
+  - Shared memory is used instead, but limits performance on GPUs with small shared memory (e.g., MI250x).
+
+- Performance Factors:
+  - Shared memory bandwidth and compiler overhead may impact performance.
+  - H100’s larger shared memory (3.5× MI250x) enables higher concurrency.
+
+8. Conclusion and Future Work (Section 9)
+----------------------------------------
+"Future directions include a more robust tuning framework, investigating more optimizations through just-in-time compilation technology, and adding support for non-uniform batches of different sizes and/or different bandwidths."
+
+- Just-In-Time (JIT) Compilation:
+  - Use nvrtc (NVIDIA) or hiprtc (AMD) to build optimized kernels for specific (kl, ku) pairs.
+  - Requires user intervention to create/destroy kernel instances.
+  - Avoids compiling numerous kernel variants (e.g., 256 for KL = KU = 15).
+
+- Non-Uniform Batches:
+  - Current design assumes uniform matrix sizes and bandwidths.
+  - Future work aims to support varying sizes and bandwidths.
+
+- Tuning Framework:
+  - Current tuning via benchmark sweeps for kl, ku ∈ [0:32], n ≤ 1024.
+  - Future work proposes a more automated, robust tuning system.
+
+---------------------------------------------------
+The solver provides a portable, efficient solution for batched band linear systems on GPUs, leveraging shared memory and the sliding window technique. It achieves significant speedups on NVIDIA H100 GPUs, with moderate gains on AMD MI250x due to shared memory constraints.

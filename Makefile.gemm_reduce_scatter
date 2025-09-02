@@ -1,0 +1,32 @@
+# Makefile for gemm_reduce_scatter.cu
+# Build: make -f Makefile.gemm_reduce_scatter
+# Run:   mpirun -np P ./gemm_reduce_scatter M K N
+
+# Compiler and flags
+MPICXX = mpicxx
+NVCC = nvcc
+CXXFLAGS = -O3 -std=c++17
+NVCCFLAGS = -O3 -std=c++17
+
+# Libraries
+LIBS = -lcudart -lcublasLt -lcublas
+
+# Target
+TARGET = gemm_reduce_scatter
+
+# Default target
+all: $(TARGET)
+
+# Compile CUDA MPI program
+$(TARGET): gemm_reduce_scatter.cu
+	$(NVCC) $(NVCCFLAGS) -I/usr/local/openmpi/5.0.2_gcc-12.2.0/include -L/usr/local/openmpi/5.0.2_gcc-12.2.0/lib -lmpi $(LIBS) $< -o $@
+
+# Clean
+clean:
+	rm -f $(TARGET)
+
+# Test run
+test: $(TARGET)
+	mpirun -np 4 ./$(TARGET) 128 64 256
+
+.PHONY: all clean test 
